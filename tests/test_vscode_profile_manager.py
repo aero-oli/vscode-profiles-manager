@@ -16,7 +16,13 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "skills" / "vscode-profiles-manager" / "scripts" / "vscode_profile_manager.py"
+SCRIPT = (
+    ROOT
+    / "skills"
+    / "vscode-profiles-manager"
+    / "scripts"
+    / "vscode_profile_manager.py"
+)
 module_spec = importlib.util.spec_from_file_location("vscode_profile_manager", SCRIPT)
 vpm = importlib.util.module_from_spec(module_spec)
 assert module_spec.loader is not None
@@ -95,16 +101,16 @@ class JsoncTests(unittest.TestCase):
         self.assertEqual(replaced["files.associations"], {})
         self.assertEqual(deep["files.associations"], {"*.old": "old"})
 
-    def test_merge_settings_refuses_comment_loss_without_opt_in(self) -> None:
+    def test_merge_settings_refuses_comment_loss_inside_replaced_value(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
             path.write_text(
-                '{\n  // keep me\n  "editor.fontSize": 14\n}\n', encoding="utf-8"
+                '{"files.exclude": {\n  // keep me\n  "old":true\n}}', encoding="utf-8"
             )
             args = base_args(
                 user_dir=tmp,
                 file=str(path),
-                set_json='{"editor.fontSize":16}',
+                set_json='{"files.exclude":{"new":true}}',
                 remove_key=[],
                 strategy="replace",
             )
@@ -113,6 +119,50 @@ class JsoncTests(unittest.TestCase):
                 vpm.command_merge_settings(args)
 
             self.assertIn("// keep me", path.read_text(encoding="utf-8"))
+
+    def test_settings_preserve_comments_layout_and_no_op_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            original = (
+                b'{\r\n\t// editor\r\n\t"size": 14,\r\n\t"keep": [1,2,],\r\n}\r\n'
+            )
+            path.write_bytes(original)
+            args = base_args(
+                user_dir=tmp, file=str(path), set_json='{"size":14}', remove_key=[]
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                vpm.command_merge_settings(args)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(list(path.parent.glob("*.bak")))
+                args.set_json = '{"size":16,"new":true}'
+                args.dry_run = True
+                vpm.command_merge_settings(args)
+                self.assertEqual(path.read_bytes(), original)
+                args.dry_run = False
+                vpm.command_merge_settings(args)
+            self.assertEqual(
+                path.read_bytes(),
+                original.replace(b"14", b"16").replace(
+                    b"}\r\n", b'\t"new": true,\r\n}\r\n'
+                ),
+            )
+            self.assertEqual(next(path.parent.glob("*.bak")).read_bytes(), original)
+
+    def test_remove_keys_and_distinguish_json_numbers_from_booleans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text('{"a":1, "b":1, "c":1}', encoding="utf-8")
+            args = base_args(
+                user_dir=tmp,
+                file=str(path),
+                set_json='{"b":true}',
+                remove_key=["a", "c"],
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                vpm.command_merge_settings(args)
+            result = json.loads(path.read_bytes())
+            self.assertEqual(list(result), ["b"])
+            self.assertIs(result["b"], True)
 
     def test_atomic_write_preserves_existing_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +275,17 @@ class PathAndDiscoveryTests(unittest.TestCase):
             self.assertEqual(vpm.user_dir_from_args(args), Path(tmp).resolve() / "User")
             self.assertEqual(
                 vpm.code_context_args(args),
-                ["--user-data-dir", str(Path(tmp).resolve())],
+                [
+                    "--user-data-dir",
+                    str(Path(tmp).resolve()),
+                    "--extensions-dir",
+                    str(Path(tmp).resolve() / "extensions"),
+                ],
+            )
+            args.extensions_dir = str(Path(tmp) / "custom")
+            self.assertEqual(
+                vpm.code_context_args(args)[-2:],
+                ["--extensions-dir", str(Path(tmp).resolve() / "custom")],
             )
 
     def test_custom_user_dir_cannot_be_mistaken_for_a_cli_context(self) -> None:
@@ -241,7 +301,7 @@ class PathAndDiscoveryTests(unittest.TestCase):
                     vpm.VscodeProfileError, "cannot target custom --user-dir"
                 ),
             ):
-                vpm.command_list_extensions(args)
+                vpm.command_extensions(args)
             run.assert_not_called()
 
             isolated = base_args(
@@ -328,6 +388,95 @@ class PathAndDiscoveryTests(unittest.TestCase):
 
 
 class DirectProfileTests(unittest.TestCase):
+    def test_all_profile_keys_use_default_only_with_explicit_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user, profile = self.create_target(Path(tmp))
+            default = user / "settings.json"
+            local = profile / "settings.json"
+            default.write_text(
+                '{"workbench.settings.applyToAllProfiles":["shared"],"shared":1}'
+            )
+            local.write_text('{"shared":0,"local":1}')
+            args = base_args(
+                user_dir=str(user),
+                profile="python",
+                set_json='{"shared":2}',
+                remove_key=[],
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                vpm.command_show_profile(args)
+            self.assertEqual(
+                json.loads(output.getvalue())["profile"]["sharedSettings"], ["shared"]
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                vpm.command_snapshot(args)
+            self.assertEqual(
+                json.loads(output.getvalue())["profileFiles"]["settings.json"],
+                {"shared": 1, "local": 1},
+            )
+            for target in (
+                {"profile": "Python"},
+                {"profile": None, "file": str(local)},
+            ):
+                for patch, remove in [('{"shared":2}', []), ("{}", ["shared"])]:
+                    with (
+                        self.subTest(target=target, patch=patch),
+                        self.assertRaisesRegex(vpm.VscodeProfileError, "Default"),
+                    ):
+                        vpm.command_merge_settings(
+                            base_args(
+                                user_dir=str(user),
+                                set_json=patch,
+                                remove_key=remove,
+                                **target,
+                            )
+                        )
+            args.allow_shared_settings = True
+            args.set_json = '{"shared":2,"local":2}'
+            with self.assertRaisesRegex(vpm.VscodeProfileError, "separate"):
+                vpm.command_merge_settings(args)
+            self.assertEqual(vpm.load_jsonc(default)["shared"], 1)
+            args.set_json = '{"shared":2}'
+            with contextlib.redirect_stdout(io.StringIO()):
+                vpm.command_merge_settings(args)
+            self.assertEqual(vpm.load_jsonc(default)["shared"], 2)
+            self.assertEqual(vpm.load_jsonc(local), {"shared": 0, "local": 1})
+            self.assertEqual(vpm.load_jsonc(next(user.glob("*.bak")))["shared"], 1)
+
+    def test_settings_reject_internal_files_and_links_inside_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            user, profile = self.create_target(Path(tmp))
+            registry = write_local_profiles(
+                user, [{"location": "abc123", "name": "Python"}]
+            )
+            default = user / "settings.json"
+            default.write_text("{}")
+            linked = profile / "settings.json"
+            linked.symlink_to(default)
+            for target in (
+                {"file": str(registry)},
+                {"file": str(user / "globalStorage" / "settings.json")},
+                {"file": str(linked)},
+                {"profile": "Python"},
+            ):
+                with (
+                    self.subTest(target=target),
+                    self.assertRaises(vpm.VscodeProfileError),
+                ):
+                    vpm.command_merge_settings(
+                        base_args(
+                            user_dir=str(user),
+                            set_json='{"changed":true}',
+                            remove_key=[],
+                            **target,
+                        )
+                    )
+            self.assertEqual(default.read_text(), "{}")
+            self.assertNotIn("changed", vpm.load_jsonc(registry))
+            self.assertFalse(list(user.rglob("*.bak")))
+
     def test_shared_resources_resolve_to_default_and_snapshot_effective_content(
         self,
     ) -> None:
@@ -497,6 +646,7 @@ class DirectProfileTests(unittest.TestCase):
                 cwd=tmp,
                 capture_output=True,
                 text=True,
+                check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(
@@ -513,7 +663,7 @@ class DirectProfileTests(unittest.TestCase):
     def test_show_profile_reports_paths_and_extensions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            user_dir, profile_dir = self.create_target(root)
+            _, profile_dir = self.create_target(root)
             (profile_dir / "settings.json").write_text("{}", encoding="utf-8")
             output = io.StringIO()
             args = base_args(user_data_dir=str(root), profile="Python")
@@ -685,7 +835,164 @@ class DirectProfileTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class ExtensionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        write_local_profiles(
+            self.root / "User",
+            [
+                {"name": "Python", "location": "abc"},
+                {
+                    "name": "Shared",
+                    "location": "xyz",
+                    "useDefaultFlags": {"extensions": True},
+                },
+            ],
+        )
+
+    def invoke(self, *argv):
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                sys, "argv", ["helper", "--user-data-dir", str(self.root), *argv]
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            status = vpm.main()
+        return status, json.loads(out.getvalue()) if out.getvalue() else {}
+
+    def test_shared_extensions_and_unknown_profiles_stop_before_mutation(self):
+        with mock.patch.object(
+            vpm.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+        ) as run:
+            for name in ("Shared", "Missing"):
+                for cmd in (
+                    "install-extensions",
+                    "uninstall-extensions",
+                    "update-extensions",
+                ):
+                    extra = (
+                        [] if cmd == "update-extensions" else ["--extensions", "a.b"]
+                    )
+                    with self.subTest(name=name, cmd=cmd):
+                        self.assertNotEqual(
+                            self.invoke(cmd, "--profile", name, *extra)[0], 0
+                        )
+            run.assert_not_called()
+
+    def test_extension_cli_resolves_names_and_verifies_versions(self):
+        with mock.patch.object(
+            vpm.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="a.b@1.2.0\n", stderr=""),
+        ) as run:
+            for args, flags in [
+                (
+                    ["install-extensions", "--extensions", "a.b", "--force"],
+                    ["--install-extension", "a.b", "--force"],
+                ),
+                (["update-extensions"], ["--update-extensions"]),
+                (
+                    ["list-extensions", "--show-versions"],
+                    ["--list-extensions", "--show-versions"],
+                ),
+            ]:
+                with self.subTest(args=args):
+                    run.reset_mock()
+                    status, report = self.invoke(*args, "--profile", "python")
+                    self.assertEqual(status, 0)
+                    for flag in flags:
+                        self.assertIn(flag, run.call_args_list[0].args[0])
+                    for call in run.call_args_list:
+                        command = call.args[0]
+                        self.assertEqual(
+                            command[command.index("--profile") + 1], "Python"
+                        )
+                        self.assertEqual(
+                            command[command.index("--extensions-dir") + 1],
+                            str(self.root / "extensions"),
+                        )
+                    self.assertIn("--show-versions", run.call_args.args[0])
+                    self.assertEqual(report["extensions"], ["a.b@1.2.0"])
+
+    def test_zero_exit_is_not_enough_for_an_unfulfilled_extension_change(self):
+        with mock.patch.object(
+            vpm.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="a.b@1.0.0\n", stderr=""),
+        ):
+            for action, extension in (
+                ("install-extensions", "a.b@2.0.0"),
+                ("install-extensions", "missing.id"),
+                ("uninstall-extensions", "a.b"),
+            ):
+                with self.subTest(action=action, extension=extension):
+                    status, report = self.invoke(
+                        action, "--profile", "Python", "--extensions", extension
+                    )
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(extension, report["error"])
+
+    def test_continue_on_error_processes_all_and_reports_failure(self):
+        for cmd in ("install-extensions", "uninstall-extensions"):
+            with (
+                self.subTest(cmd=cmd),
+                mock.patch.object(
+                    vpm.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=2, stdout="", stderr="failed"),
+                ),
+            ):
+                status, report = self.invoke(
+                    cmd,
+                    "--profile",
+                    "Python",
+                    "--extensions",
+                    "a.b",
+                    "c.d",
+                    "--continue-on-error",
+                )
+                self.assertEqual(len(report["results"]), 2)
+                self.assertNotEqual(status, 0)
+
+
 class BackupRestoreTests(unittest.TestCase):
+    def test_restore_rejects_existing_links_to_another_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            user = root / "User"
+            profile = user / "profiles" / "abc"
+            profile.mkdir(parents=True)
+            local = profile / "settings.json"
+            local.write_text('{"named":true}')
+            archive, _ = vpm.create_backup_archive(
+                base_args(), user, root / "out", profile_id="abc"
+            )
+            default = user / "settings.json"
+            default.write_text('{"default":true}')
+            local.unlink()
+            local.symlink_to(default)
+            for confirm in (False, True):
+                args = base_args(
+                    user_dir=str(user),
+                    archive=str(archive),
+                    confirm=confirm,
+                    allow_variant_mismatch=False,
+                    allow_profile_mismatch=False,
+                    backup_dir=str(root / "out"),
+                )
+                with (
+                    self.subTest(confirm=confirm),
+                    self.assertRaises(vpm.VscodeProfileError),
+                ):
+                    vpm.command_restore(args)
+                self.assertEqual(default.read_text(), '{"default":true}')
+
     def test_restore_validates_all_payloads_before_preview_or_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -844,9 +1151,11 @@ class BackupRestoreTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path, "w") as archive:
                 archive.writestr(vpm.BACKUP_MANIFEST_NAME, json.dumps(manifest))
                 archive.writestr("../outside", "bad")
-            with zipfile.ZipFile(archive_path) as archive:
-                with self.assertRaisesRegex(vpm.VscodeProfileError, "Unsafe"):
-                    vpm.restore_members(archive, manifest, Path(tmp) / "User")
+            with (
+                zipfile.ZipFile(archive_path) as archive,
+                self.assertRaisesRegex(vpm.VscodeProfileError, "Unsafe"),
+            ):
+                vpm.restore_members(archive, manifest, Path(tmp) / "User")
 
     def test_restore_rejects_internal_state_and_duplicate_zip_members(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -863,11 +1172,13 @@ class BackupRestoreTests(unittest.TestCase):
             with zipfile.ZipFile(internal_archive, "w") as archive:
                 archive.writestr(vpm.BACKUP_MANIFEST_NAME, json.dumps(manifest))
                 archive.writestr(internal_member, "sqlite")
-            with zipfile.ZipFile(internal_archive) as archive:
-                with self.assertRaisesRegex(
+            with (
+                zipfile.ZipFile(internal_archive) as archive,
+                self.assertRaisesRegex(
                     vpm.VscodeProfileError, "Unexpected user-config"
-                ):
-                    vpm.restore_members(archive, manifest, root / "User")
+                ),
+            ):
+                vpm.restore_members(archive, manifest, root / "User")
 
             duplicate_archive = root / "duplicate.zip"
             duplicate_manifest = {**manifest, "files": ["settings.json"]}
@@ -878,9 +1189,11 @@ class BackupRestoreTests(unittest.TestCase):
                 archive.writestr("settings.json", "{}")
                 with self.assertWarns(UserWarning):
                     archive.writestr("settings.json", '{"duplicate":true}')
-            with zipfile.ZipFile(duplicate_archive) as archive:
-                with self.assertRaisesRegex(vpm.VscodeProfileError, "duplicate member"):
-                    vpm.restore_members(archive, duplicate_manifest, root / "User")
+            with (
+                zipfile.ZipFile(duplicate_archive) as archive,
+                self.assertRaisesRegex(vpm.VscodeProfileError, "duplicate member"),
+            ):
+                vpm.restore_members(archive, duplicate_manifest, root / "User")
 
     def test_restore_previews_then_atomically_restores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -922,13 +1235,15 @@ class BackupRestoreTests(unittest.TestCase):
                 allow_variant_mismatch=False,
                 allow_profile_mismatch=False,
             )
-            with mock.patch.object(
-                vpm,
-                "create_backup_archive",
-                return_value=(Path(tmp) / "recovery.zip", {}),
+            with (
+                mock.patch.object(
+                    vpm,
+                    "create_backup_archive",
+                    return_value=(Path(tmp) / "recovery.zip", {}),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    vpm.command_restore(confirm_args)
+                vpm.command_restore(confirm_args)
 
             self.assertEqual(
                 json.loads(settings.read_text(encoding="utf-8"))["value"], "restored"

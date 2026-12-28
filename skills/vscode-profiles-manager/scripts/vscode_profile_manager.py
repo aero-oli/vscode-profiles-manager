@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""
-Safe helper for creating, editing, auditing, backing up, and maintaining VS Code profiles.
-
-Design goals:
-- stdlib only
-- readable output for agents
-- no direct edits to VS Code internal state databases
-- backups before mutation
-"""
+"""Manage VS Code profile files and extensions using the standard library."""
 
 from __future__ import annotations
 
@@ -17,18 +9,17 @@ import difflib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-# Editable defaults
 DEFAULT_VARIANT = "code"  # code | insiders | codium | custom
 DEFAULT_CODE_BIN_BY_VARIANT = {
     "code": "code",
@@ -44,13 +35,13 @@ class VscodeProfileError(RuntimeError):
     pass
 
 
-def eprint(*args: Any) -> None:
-    print(*args, file=sys.stderr)
+def print_json(value: Any) -> None:
+    print(json.dumps(value, indent=2))
 
 
 def now_stamp() -> str:
     """Return a collision-resistant, sortable local timestamp."""
-    return _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return _dt.datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
 
 
 def expand_path(value: str | Path) -> Path:
@@ -72,11 +63,14 @@ def user_dir_for_variant(
     user_dir_override: str | None = None,
     user_data_dir: str | None = None,
 ) -> Path:
-    if user_dir_override and user_data_dir:
-        if expand_path(user_dir_override) != expand_path(user_data_dir) / "User":
-            raise VscodeProfileError(
-                "Conflicting --user-dir and --user-data-dir; select one instance."
-            )
+    if (
+        user_dir_override
+        and user_data_dir
+        and expand_path(user_dir_override) != expand_path(user_data_dir) / "User"
+    ):
+        raise VscodeProfileError(
+            "Conflicting --user-dir and --user-data-dir; select one instance."
+        )
     if user_dir_override:
         return expand_path(user_dir_override)
     if user_data_dir:
@@ -96,8 +90,6 @@ def user_dir_for_variant(
             )
         return Path(appdata) / app / "User"
     # Linux and other Unix-like systems
-    if variant == "codium":
-        return home / ".config" / "VSCodium" / "User"
     return home / ".config" / app / "User"
 
 
@@ -114,9 +106,17 @@ def user_dir_from_args(args: argparse.Namespace, variant: str | None = None) -> 
 
 
 def code_context_args(args: argparse.Namespace) -> list[str]:
-    user_dir_from_args(args)  # Reject conflicting directory overrides for CLI work too.
-    user_data_dir = getattr(args, "user_data_dir", None)
-    return ["--user-data-dir", str(expand_path(user_data_dir))] if user_data_dir else []
+    user_dir_from_args(args)  # Keep the file and CLI targets in sync.
+    data = getattr(args, "user_data_dir", None)
+    extensions = getattr(args, "extensions_dir", None)
+    context = []
+    if data:
+        root = expand_path(data)
+        context += ["--user-data-dir", str(root)]
+        extensions = extensions or root / "extensions"
+    if extensions:
+        context += ["--extensions-dir", str(expand_path(extensions))]
+    return context
 
 
 def cli_context_issue(
@@ -167,92 +167,40 @@ def ensure_within(path: Path, root: Path, label: str) -> Path:
         raise VscodeProfileError(
             f"{label} escapes the allowed directory {root_resolved}: {resolved}"
         ) from exc
+    if resolved != root_resolved / path.relative_to(root):
+        raise VscodeProfileError(f"{label} redirects through a link: {path}")
     return resolved
 
 
+# Match strings first so comment markers and commas inside them remain literal.
+STRING = r'"(?:[^"\\]|\\.)*"'
+COMMENTS = re.compile(STRING + r"|//[^\r\n]*|/\*.*?\*/|/\*", re.DOTALL)
+MEMBER = re.compile(r"\s*(" + STRING + r")\s*:\s*")
+TRAILING_COMMAS = re.compile(STRING + r"|,(?=\s*[\]}])")
+
+
+def mask_comments(text: str) -> str:
+    """Preserve offsets so edits can be made against the original JSONC."""
+
+    def mask(match: re.Match) -> str:
+        token = match[0]
+        if token == "/*":
+            raise VscodeProfileError("Unterminated JSONC block comment")
+        return token if token.startswith('"') else re.sub(r"[^\r\n]", " ", token)
+
+    return COMMENTS.sub(mask, text)
+
+
+def strip_trailing_commas(masked: str) -> str:
+    return TRAILING_COMMAS.sub(lambda m: " " if m[0] == "," else m[0], masked)
+
+
 def strip_jsonc(text: str) -> str:
-    """Remove comments and trailing commas from JSONC-like files.
-
-    This is deliberately small and conservative. It handles normal VS Code JSONC settings well,
-    but it is not a full JSONC parser.
-    """
-    out: list[str] = []
-    i = 0
-    in_string = False
-    escape = False
-    while i < len(text):
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < len(text) else ""
-        if in_string:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and nxt == "/":
-            out.append(" ")
-            i += 2
-            while i < len(text) and text[i] not in "\r\n":
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            out.append(" ")
-            i += 2
-            while i + 1 < len(text) and not (text[i] == "*" and text[i + 1] == "/"):
-                if text[i] in "\r\n":
-                    out.append(text[i])
-                i += 1
-            if i + 1 >= len(text):
-                raise VscodeProfileError("Unterminated JSONC block comment")
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
-
-    return strip_trailing_commas("".join(out))
+    return strip_trailing_commas(mask_comments(text))
 
 
-def strip_trailing_commas(text: str) -> str:
-    out: list[str] = []
-    i = 0
-    in_string = False
-    escape = False
-    while i < len(text):
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == ",":
-            j = i + 1
-            while j < len(text) and text[j] in " \t\r\n":
-                j += 1
-            if j < len(text) and text[j] in "}]":
-                i += 1
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+def has_jsonc_comments(text: str) -> bool:
+    return any(m[0].startswith("/") for m in COMMENTS.finditer(text))
 
 
 def parse_jsonc(text: str, label: str, default: Any | None = None) -> Any:
@@ -270,29 +218,6 @@ def load_jsonc(path: Path, default: Any | None = None) -> Any:
             return default
         raise FileNotFoundError(path)
     return parse_jsonc(path.read_text(encoding="utf-8"), str(path), default)
-
-
-def has_jsonc_comments(text: str) -> bool:
-    """Return True when text contains line or block comments outside strings."""
-    i = 0
-    in_string = False
-    escape = False
-    while i < len(text):
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < len(text) else ""
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "/" and nxt in {"/", "*"}:
-            return True
-        i += 1
-    return False
 
 
 def atomic_write_bytes(path: Path, content: bytes, mode: int | None = None) -> None:
@@ -344,29 +269,101 @@ def merge_settings_data(
     if strategy == "deep":
         return merge_dict(dict(base), patch)
     if strategy != "replace":
-        raise VscodeProfileError("settingsMerge must be 'replace' or 'deep'")
-    updated = dict(base)
-    updated.update(patch)
-    return updated
+        raise VscodeProfileError("Use 'replace' or 'deep' for --strategy.")
+    return base | patch
 
 
-def json_diff(path: Path, before: Any, after: Any) -> str:
-    before_text = json.dumps(before, indent=JSON_INDENT, ensure_ascii=False).splitlines(
-        keepends=True
-    )
-    after_text = json.dumps(after, indent=JSON_INDENT, ensure_ascii=False).splitlines(
-        keepends=True
-    )
-    return "".join(
-        difflib.unified_diff(
-            before_text, after_text, fromfile=str(path), tofile=f"{path} (planned)"
+def edit_settings(
+    text: str, before: dict, after: dict, allow_comment_loss: bool
+) -> str:
+    """Patch top-level values, leaving unrelated JSONC and whitespace intact."""
+    if not text.strip():
+        return json.dumps(after, indent=JSON_INDENT, ensure_ascii=False) + "\n"
+
+    masked = mask_comments(text)
+    clean = strip_trailing_commas(masked)
+    close = clean.rindex("}")
+    cursor = clean.index("{") + 1
+    newline = "\r\n" if "\r\n" in text else "\n"
+    multiline = "\n" in text[cursor:close]
+    style = re.search(r'\n([ \t]*)"', text)
+    indent = style[1] if style else " " * JSON_INDENT
+    decoder = json.JSONDecoder()
+    edits = []
+    last_key = next(reversed(after), None)
+    trailing = masked[:close].rstrip().endswith(",")
+    colon = ": "
+    separator = ", "
+
+    def encode(value: Any) -> str:
+        encoded = json.dumps(
+            value, ensure_ascii=False, indent=indent if multiline else None
         )
-    )
+        return encoded.replace("\n", newline + indent)
 
+    for key, value in before.items():
+        member = MEMBER.match(clean, cursor)
+        if not member or json.loads(member[1]) != key:
+            raise VscodeProfileError("Check settings.json for duplicate keys.")
+        start, pos = member.start(1), member.end()
+        _, end = decoder.raw_decode(clean, pos)
+        comma = masked.find(",", end, close)
+        if not multiline:
+            colon = ":" if text[pos - 1] == ":" else ": "
+            if comma >= 0 and comma + 1 < close:
+                separator = ", " if text[comma + 1].isspace() else ","
+        if key not in after:
+            edits.append((start, end, ""))
+        elif json.dumps(value) != json.dumps(after[key]):
+            edits.append((pos, end, encode(after[key])))
+        needs_comma = key in after and (key != last_key or trailing)
+        if comma >= 0 and not needs_comma:
+            edits.append((comma, comma + 1, ""))
+        elif comma < 0 and needs_comma:
+            edits.append((end, end, ","))
+        cursor = comma + 1 if comma >= 0 else end
+    if masked[cursor:close].strip():
+        raise VscodeProfileError("Check settings.json for duplicate keys.")
 
-def remove_keys(data: dict[str, Any], keys: Iterable[str]) -> None:
-    for key in keys:
-        data.pop(key, None)
+    added = [
+        json.dumps(key, ensure_ascii=False) + colon + encode(value)
+        for key, value in after.items()
+        if key not in before
+    ]
+    if added:
+        if multiline:
+            insert = text.rfind("\n", 0, close) + 1
+            if text[insert:close].strip():
+                insert = close
+            prefix = newline if insert == close and text[close - 1] != "\n" else ""
+            block = (
+                prefix
+                + indent
+                + ("," + newline + indent).join(added)
+                + ("," if trailing else "")
+                + newline
+            )
+        else:
+            insert = close
+            prefix = (
+                separator[1:]
+                if before.keys() & after.keys() and not text[close - 1].isspace()
+                else ""
+            )
+            block = prefix + separator.join(added) + ("," if trailing else "")
+        edits.append((insert, insert, block))
+
+    for start, end, replacement in reversed(edits):
+        if not allow_comment_loss and has_jsonc_comments(text[start:end]):
+            raise VscodeProfileError(
+                "This value contains comments. Edit it in VS Code or use --allow-comment-loss."
+            )
+        text = text[:start] + replacement + text[end:]
+    if json.dumps(parse_jsonc(text, "edited settings")) != json.dumps(after):
+        raise VscodeProfileError(
+            "Could not preserve the settings layout. Edit in VS Code."
+        )
+    return text
 
 
 def build_paths(args: argparse.Namespace) -> dict[str, str | bool]:
@@ -389,7 +386,7 @@ def build_paths(args: argparse.Namespace) -> dict[str, str | bool]:
 
 
 def command_paths(args: argparse.Namespace) -> None:
-    print(json.dumps(build_paths(args), indent=2))
+    print_json(build_paths(args))
 
 
 def read_local_profiles(user_dir: Path) -> dict[str, dict[str, Any]] | None:
@@ -437,7 +434,7 @@ def read_sync_profiles(user_dir: Path) -> dict[str, dict[str, Any]]:
         sync_data = raw.get("syncData", {}) if isinstance(raw, dict) else {}
         content = sync_data.get("content")
         profiles = json.loads(content) if isinstance(content, str) else content
-    except Exception:
+    except (AttributeError, OSError, ValueError, VscodeProfileError):
         return {}
     if not isinstance(profiles, list):
         return {}
@@ -505,12 +502,7 @@ def discover_profiles(user_dir: Path) -> list[dict[str, Any]]:
 
 def command_list_profiles(args: argparse.Namespace) -> None:
     user_dir = user_dir_from_args(args)
-    print(
-        json.dumps(
-            {"userDir": str(user_dir), "profiles": discover_profiles(user_dir)},
-            indent=2,
-        )
-    )
+    print_json({"userDir": str(user_dir), "profiles": discover_profiles(user_dir)})
 
 
 def default_profile_info(user_dir: Path) -> dict[str, Any]:
@@ -582,39 +574,48 @@ def require_profile_dir(profile: dict[str, Any], user_dir: Path) -> Path:
     return profile_dir
 
 
-def command_show_profile(args: argparse.Namespace) -> None:
-    user_dir = user_dir_from_args(args)
+ALL_PROFILES = "workbench.settings.applyToAllProfiles"
+
+
+def shared_settings(user_dir: Path) -> list[str]:
+    path = ensure_within(user_dir / "settings.json", user_dir, "Default settings")
+    settings = load_jsonc(path, default={})
+    keys = settings.get(ALL_PROFILES, []) if isinstance(settings, dict) else None
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        raise VscodeProfileError(f"Check {ALL_PROFILES} in Default settings.")
+    return keys
+
+
+def inspect_profile(args: argparse.Namespace, user_dir: Path):
     profile, matched_by = resolve_profile_reference(user_dir, args.profile)
-    profile_name = profile.get("name")
-    context_issue = cli_context_issue(args)
-    if matched_by == "id" and not profile_name:
-        extension_context: dict[str, Any] = {
-            "profile": None,
+    profile["sharedSettings"] = shared_settings(user_dir)
+    name = profile["name"]
+    issue = cli_context_issue(args)
+    if not name or issue:
+        extensions = {
+            "profile": name,
             "extensions": [],
-            "error": "Extensions cannot be targeted safely because this internal ID has no verified display name.",
-        }
-    elif context_issue:
-        extension_context = {
-            "profile": profile_name,
-            "extensions": [],
-            "error": context_issue,
+            "error": issue or "No verified display name for this profile ID.",
         }
     else:
-        extension_context = extension_snapshot_for_profile(
+        extensions = extension_snapshot_for_profile(
             code_bin_for_variant(args.variant, args.code_bin),
-            None if matched_by == "default" else profile_name,
+            None if matched_by == "default" else name,
             code_context_args(args),
         )
-    print(
-        json.dumps(
-            {
-                "userDir": str(user_dir),
-                "matchedBy": matched_by,
-                "profile": profile,
-                "extensionContext": extension_context,
-            },
-            indent=2,
-        )
+    return profile, matched_by, extensions
+
+
+def command_show_profile(args: argparse.Namespace) -> None:
+    user_dir = user_dir_from_args(args)
+    profile, matched_by, extensions = inspect_profile(args, user_dir)
+    print_json(
+        {
+            "userDir": str(user_dir),
+            "matchedBy": matched_by,
+            "profile": profile,
+            "extensionContext": extensions,
+        }
     )
 
 
@@ -625,55 +626,26 @@ class BackupItem:
 
 
 SAFE_PROFILE_FILES = ("settings.json", "keybindings.json", "tasks.json", "mcp.json")
-SAFE_DEFAULT_FILES = SAFE_PROFILE_FILES
 BACKUP_MANIFEST_NAME = "backup-manifest.json"
 EXTENSIONS_SNAPSHOT_NAME = "extensions-snapshot.json"
 
 
-def collect_snippet_items(snippets_dir: Path, archive_prefix: str) -> list[BackupItem]:
-    items: list[BackupItem] = []
-    if not snippets_dir.exists():
-        return items
-    for child in sorted(snippets_dir.rglob("*")):
-        if child.is_symlink():
-            continue
-        if child.is_file():
-            items.append(
-                BackupItem(
-                    child,
-                    f"{archive_prefix}/{child.relative_to(snippets_dir).as_posix()}",
-                )
-            )
-    return items
-
-
-def collect_profile_backup_items(user_dir: Path, profile_id: str) -> list[BackupItem]:
-    profile_id = validate_profile_id(profile_id)
-    profile_dir = ensure_within(
-        user_dir / "profiles" / profile_id, user_dir / "profiles", "profileId"
-    )
-    items = [
-        BackupItem(profile_dir / filename, f"profiles/{profile_id}/{filename}")
-        for filename in SAFE_PROFILE_FILES
-        if (profile_dir / filename).is_file()
-        and not (profile_dir / filename).is_symlink()
+def collect_profile_backup_items(
+    user_dir: Path, profile_id: str | None
+) -> list[BackupItem]:
+    folder = user_dir
+    if profile_id:
+        folder = user_dir / "profiles" / validate_profile_id(profile_id)
+        ensure_within(folder, user_dir, "profile directory")
+    files = [folder / name for name in SAFE_PROFILE_FILES]
+    snippets = folder / "snippets"
+    if not snippets.is_symlink():
+        files.extend(sorted(snippets.rglob("*")))
+    return [
+        BackupItem(path, path.relative_to(user_dir).as_posix())
+        for path in files
+        if path.is_file() and not path.is_symlink()
     ]
-    items.extend(
-        collect_snippet_items(
-            profile_dir / "snippets", f"profiles/{profile_id}/snippets"
-        )
-    )
-    return items
-
-
-def collect_default_backup_items(user_dir: Path) -> list[BackupItem]:
-    items = [
-        BackupItem(user_dir / filename, filename)
-        for filename in SAFE_DEFAULT_FILES
-        if (user_dir / filename).is_file() and not (user_dir / filename).is_symlink()
-    ]
-    items.extend(collect_snippet_items(user_dir / "snippets", "snippets"))
-    return items
 
 
 def collect_backup_items(
@@ -681,7 +653,7 @@ def collect_backup_items(
 ) -> list[BackupItem]:
     if profile_id:
         return collect_profile_backup_items(user_dir, profile_id)
-    items = collect_default_backup_items(user_dir)
+    items = collect_profile_backup_items(user_dir, None)
     if default_only:
         return items
     profiles_dir = user_dir / "profiles"
@@ -700,14 +672,15 @@ def extension_snapshot_for_profile(
     code_bin: str,
     profile: str | None,
     context_args: list[str],
+    show_versions: bool = True,
 ) -> dict[str, Any]:
-    cmd = [code_bin, "--list-extensions", "--show-versions", *context_args]
+    cmd = [code_bin, "--list-extensions", *context_args]
+    if show_versions:
+        cmd.append("--show-versions")
     if profile:
         cmd += ["--profile", profile]
     try:
-        proc = subprocess.run(
-            cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
+        proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
     except OSError as exc:
         return {
             "profile": profile,
@@ -746,29 +719,21 @@ def collect_extension_snapshots(
         ]
     code_bin = code_bin_for_variant(args.variant, getattr(args, "code_bin", None))
     context = code_context_args(args)
-    if default_only:
-        return [extension_snapshot_for_profile(code_bin, None, context)]
     if profile_id:
-        name = profile_name
-        if not name:
-            name = next(
-                (
-                    p["name"]
-                    for p in discover_profiles(user_dir)
-                    if p["id"] == profile_id
-                ),
-                None,
+        name = profile_name or next(
+            (p["name"] for p in discover_profiles(user_dir) if p["id"] == profile_id),
+            None,
+        )
+        names = [name] if name else []
+    else:
+        names = [None]
+        if not default_only:
+            names.extend(
+                p["name"]
+                for p in discover_profiles(user_dir)
+                if p["name"] and p["profileDirExists"]
             )
-        return [extension_snapshot_for_profile(code_bin, name, context)] if name else []
-    if profile_name:
-        return [extension_snapshot_for_profile(code_bin, profile_name, context)]
-    snapshots = [extension_snapshot_for_profile(code_bin, None, context)]
-    snapshots.extend(
-        extension_snapshot_for_profile(code_bin, profile["name"], context)
-        for profile in discover_profiles(user_dir)
-        if profile.get("name") and profile.get("profileDirExists")
-    )
-    return snapshots
+    return [extension_snapshot_for_profile(code_bin, name, context) for name in names]
 
 
 def create_backup_archive(
@@ -869,14 +834,10 @@ def command_backup(args: argparse.Namespace) -> None:
     default_only = False
     if args.profile:
         profile, matched_by = resolve_profile_reference(user_dir, args.profile)
-        if matched_by == "default":
-            require_profile_dir(profile, user_dir)
-            default_only = True
-            profile_name = "Default"
-        else:
-            require_profile_dir(profile, user_dir)
-            profile_id = validate_profile_id(profile["id"])
-            profile_name = profile.get("name")
+        require_profile_dir(profile, user_dir)
+        default_only = matched_by == "default"
+        profile_id = profile["id"]
+        profile_name = profile["name"]
     out_dir = expand_path(args.out or (Path.home() / "Desktop" / BACKUP_DIR_NAME))
     zip_path, manifest = create_backup_archive(
         args,
@@ -886,161 +847,203 @@ def command_backup(args: argparse.Namespace) -> None:
         profile_name=profile_name,
         default_only=default_only,
     )
-    print(
-        json.dumps(
-            {"backup": str(zip_path), "matchedBy": matched_by, "manifest": manifest},
-            indent=2,
-        )
-    )
+    print_json({"backup": str(zip_path), "matchedBy": matched_by, "manifest": manifest})
 
 
 def command_validate(args: argparse.Namespace) -> None:
     path = expand_path(args.file)
     value = load_jsonc(path)
-    print(
-        json.dumps(
-            {"file": str(path), "valid": True, "type": type(value).__name__}, indent=2
+    print_json({"file": str(path), "valid": True, "type": type(value).__name__})
+
+
+def settings_target(args: argparse.Namespace, keys: set[str]) -> tuple[Path, str]:
+    user_dir = user_dir_from_args(args)
+    if args.profile is not None:
+        profile, matched_by = resolve_profile_reference(user_dir, args.profile)
+        require_profile_dir(profile, user_dir)
+    else:
+        # Only accept the two supported layouts, before following any links.
+        path = Path(os.path.expandvars(args.file)).expanduser().absolute()
+        named = path.parent.parent.name == "profiles"
+        root = path.parent.parent.parent if named else path.parent
+        if path.name != "settings.json" or root.resolve() != user_dir.resolve():
+            raise VscodeProfileError(
+                "Target escapes the allowed Default or profile settings.json paths."
+            )
+        ensure_within(path, root, "settings file")
+        profile = default_profile_info(user_dir)
+        if named:
+            profile = next(
+                (p for p in discover_profiles(user_dir) if p["id"] == path.parent.name),
+                None,
+            )
+            if not profile:
+                raise VscodeProfileError("Unknown profile settings directory.")
+        matched_by = "file"
+
+    default = user_dir / "settings.json"
+    target = Path(profile["settingsFile"])
+    if profile["id"]:
+        shared = (
+            keys
+            if "settings" in profile["sharedWithDefault"]
+            else keys.intersection([ALL_PROFILES, *shared_settings(user_dir)])
         )
-    )
+        if shared and shared != keys:
+            raise VscodeProfileError(
+                "Use separate edits for profile settings and shared Default keys: "
+                + ", ".join(sorted(shared))
+            )
+        if shared:
+            if not getattr(args, "allow_shared_settings", False):
+                raise VscodeProfileError(
+                    "This profile uses Default settings for "
+                    + ", ".join(sorted(shared))
+                    + ". Make them independent in VS Code or use --allow-shared-settings to change Default."
+                )
+            target = default
+    return ensure_within(target, user_dir, "settings file"), matched_by
 
 
 def command_merge_settings(args: argparse.Namespace) -> None:
-    user_dir = user_dir_from_args(args)
-    if args.profile:
-        profile, matched_by = resolve_profile_reference(user_dir, args.profile)
-        require_profile_dir(profile, user_dir)
-        if profile.get("useDefaultFlags", {}).get("settings") and not getattr(
-            args, "allow_shared_settings", False
-        ):
-            raise VscodeProfileError(
-                "This profile uses Default settings. Make settings independent in the "
-                "Profiles editor, or use --allow-shared-settings to change Default "
-                "for every profile sharing its settings."
-            )
-        path = Path(profile["settingsFile"])
-    else:
-        matched_by = "file"
-        path = expand_path(args.file)
-    path = ensure_within(path, user_dir, "settings file")
-    updates: dict[str, Any] = {}
-    if args.set_json:
-        loaded = json.loads(args.set_json)
-        if not isinstance(loaded, dict):
-            raise VscodeProfileError("--set-json must be a JSON object")
-        updates = loaded
+    updates = json.loads(args.set_json) if args.set_json else {}
+    if not isinstance(updates, dict):
+        raise VscodeProfileError("--set-json must be a JSON object")
     removals = args.remove_key or []
-
-    current = load_jsonc(path, default={})
+    path, matched_by = settings_target(args, set(updates).union(removals))
+    original = path.read_bytes().decode("utf-8") if path.exists() else ""
+    current = parse_jsonc(original, str(path))
     if not isinstance(current, dict):
-        raise VscodeProfileError(
-            f"Expected top-level object in {path}, got {type(current).__name__}"
-        )
-
-    original_text = path.read_text(encoding="utf-8") if path.exists() else ""
-    if (
-        original_text
-        and has_jsonc_comments(original_text)
-        and not getattr(args, "allow_comment_loss", False)
-    ):
-        raise VscodeProfileError(
-            f"{path} contains comments. Refusing a lossy rewrite; use VS Code, a targeted editor, or --allow-comment-loss."
-        )
+        raise VscodeProfileError(f"Expected a settings object in {path}")
     strategy = getattr(args, "strategy", "replace")
     updated = merge_settings_data(current, updates, strategy)
-    remove_keys(updated, removals)
+    for key in removals:
+        updated.pop(key, None)
+
+    changed = json.dumps(current) != json.dumps(updated)
+    allow_loss = getattr(args, "allow_comment_loss", False)
+    edited = (
+        edit_settings(original, current, updated, allow_loss) if changed else original
+    )
     if getattr(args, "dry_run", False):
-        print(json_diff(path, current, updated), end="")
+        print(
+            "".join(
+                difflib.unified_diff(
+                    original.splitlines(True),
+                    edited.splitlines(True),
+                    fromfile=str(path),
+                    tofile=f"{path} (planned)",
+                )
+            ),
+            end="",
+        )
         return
-    backup = backup_file(path)
-    write_json(path, updated)
-    # Re-read to validate.
-    load_jsonc(path)
-    print(
-        json.dumps(
-            {
-                "file": str(path),
-                "profile": args.profile,
-                "matchedBy": matched_by,
-                "backup": str(backup) if backup else None,
-                "set": list(updates),
-                "removed": removals,
-                "strategy": strategy,
-                "commentLossAllowed": bool(getattr(args, "allow_comment_loss", False)),
-            },
-            indent=2,
-        )
+    backup = None
+    if changed:
+        backup = backup_file(path)
+        atomic_write_bytes(path, edited.encode("utf-8"))
+        load_jsonc(path)
+    print_json(
+        {
+            "file": str(path),
+            "profile": args.profile,
+            "matchedBy": matched_by,
+            "changed": changed,
+            "backup": str(backup) if backup else None,
+            "set": list(updates),
+            "removed": removals,
+            "strategy": strategy,
+            "commentLossAllowed": allow_loss,
+        }
     )
 
 
-def command_list_extensions(args: argparse.Namespace) -> None:
+def unverified_extension(
+    action: str, requested: list[str | None], installed: list[str]
+) -> str | None:
+    """Return the first requested ID or pinned version missing its expected outcome."""
+    versions = {line.casefold() for line in installed}
+    ids = {line.partition("@")[0] for line in versions}
+    for ext in requested:
+        # Bulk updates and VSIX paths have no requested ID to compare.
+        if not ext or ext.lower().endswith(".vsix"):
+            continue
+        name, _, version = ext.casefold().partition("@")
+        if action == "uninstall-extensions":
+            verified = name not in ids
+        elif version and version != "prerelease":
+            verified = ext.casefold() in versions
+        else:
+            verified = name in ids
+        if not verified:
+            return ext
+    return None
+
+
+def command_extensions(args: argparse.Namespace) -> int:
     require_cli_context(args)
-    code_bin = code_bin_for_variant(args.variant, args.code_bin)
-    cmd = [code_bin, "--list-extensions", *code_context_args(args)]
-    if args.show_versions:
-        cmd.append("--show-versions")
-    if args.profile:
-        cmd += ["--profile", args.profile]
-    proc = subprocess.run(
-        cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    profile, _ = resolve_profile_reference(
+        user_dir_from_args(args),
+        args.profile,
     )
-    if proc.returncode != 0:
+    name = profile["name"]
+    if not name:
+        raise VscodeProfileError("No verified display name for this profile ID.")
+    listing = args.command == "list-extensions"
+    if not listing and "extensions" in profile["sharedWithDefault"]:
         raise VscodeProfileError(
-            proc.stderr.strip() or f"Command failed: {' '.join(cmd)}"
+            "This profile shares extensions with Default. Make extensions independent "
+            "in VS Code or target Default explicitly to change all sharing profiles."
         )
-    extensions = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    print(json.dumps({"profile": args.profile, "extensions": extensions}, indent=2))
-
-
-def command_install_extensions(args: argparse.Namespace) -> None:
-    require_cli_context(args)
     code_bin = code_bin_for_variant(args.variant, args.code_bin)
-    results: list[dict[str, Any]] = []
-    for ext in args.extensions:
-        cmd = [code_bin, "--install-extension", ext, *code_context_args(args)]
-        if args.profile:
-            cmd += ["--profile", args.profile]
-        if args.force:
-            cmd.append("--force")
-        proc = subprocess.run(
-            cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-        )
-        results.append(
-            {
-                "extension": ext,
-                "returncode": proc.returncode,
-                "stdout": proc.stdout.strip(),
-                "stderr": proc.stderr.strip(),
-            }
-        )
-        if proc.returncode != 0 and not args.continue_on_error:
-            print(json.dumps({"results": results}, indent=2))
-            raise SystemExit(proc.returncode)
-    print(json.dumps({"profile": args.profile, "results": results}, indent=2))
+    context = code_context_args(args)
+    target = name if profile["id"] else None
+    report: dict[str, Any] = {"profile": name}
+    results = []
+    if not listing:
+        report["results"] = results
+        for ext in args.extensions:
+            command = [code_bin, *context, args.operation]
+            if ext is not None:
+                command.append(ext)
+            if target:
+                command += ["--profile", target]
+            if args.force:
+                command.append("--force")
+            proc = subprocess.run(command, text=True, capture_output=True, check=False)
+            results.append(
+                {
+                    "extension": ext,
+                    "returncode": proc.returncode,
+                    "stdout": proc.stdout.strip(),
+                    "stderr": proc.stderr.strip(),
+                }
+            )
+            if proc.returncode and not args.continue_on_error:
+                break
 
-
-def command_uninstall_extensions(args: argparse.Namespace) -> None:
-    require_cli_context(args)
-    code_bin = code_bin_for_variant(args.variant, args.code_bin)
-    results: list[dict[str, Any]] = []
-    for ext in args.extensions:
-        cmd = [code_bin, "--uninstall-extension", ext, *code_context_args(args)]
-        if args.profile:
-            cmd += ["--profile", args.profile]
-        proc = subprocess.run(
-            cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    succeeded = [r["extension"] for r in results if not r["returncode"]]
+    if listing or succeeded:
+        snapshot = extension_snapshot_for_profile(
+            code_bin, target, context, not listing or args.show_versions
         )
-        results.append(
-            {
-                "extension": ext,
-                "returncode": proc.returncode,
-                "stdout": proc.stdout.strip(),
-                "stderr": proc.stderr.strip(),
-            }
-        )
-        if proc.returncode != 0 and not args.continue_on_error:
-            print(json.dumps({"results": results}, indent=2))
-            raise SystemExit(proc.returncode)
-    print(json.dumps({"profile": args.profile, "results": results}, indent=2))
+        if snapshot["returncode"] != 0:
+            report["error"] = (
+                snapshot.get("error")
+                or snapshot.get("stderr")
+                or "Could not list extensions."
+            )
+        else:
+            report["extensions"] = snapshot["extensions"]
+            mismatch = unverified_extension(
+                args.command, succeeded, snapshot["extensions"]
+            )
+            if mismatch:
+                report["error"] = (
+                    f"Installed extensions do not match the request for {mismatch}."
+                )
+    print_json(report)
+    return int("error" in report or len(succeeded) != len(results))
 
 
 def snapshot_profile_files(
@@ -1101,37 +1104,27 @@ def command_snapshot(args: argparse.Namespace) -> None:
         "profile": args.profile,
         "userDir": str(user_dir),
     }
-    code_bin = code_bin_for_variant(args.variant, args.code_bin)
     if args.profile:
-        profile, matched_by = resolve_profile_reference(user_dir, args.profile)
-        snapshot["matchedBy"] = matched_by
-        snapshot["resolvedProfile"] = profile
-        profile_name = profile.get("name")
-        context_issue = cli_context_issue(args)
-        if matched_by == "id" and not profile_name:
-            extension_snapshot = {
-                "profile": None,
-                "returncode": None,
-                "extensions": [],
-                "error": "Extension snapshot skipped because the internal ID has no verified display name.",
-            }
-        elif context_issue:
-            extension_snapshot = {
-                "profile": profile_name,
-                "returncode": None,
-                "extensions": [],
-                "error": f"Extension snapshot skipped: {context_issue}",
-            }
-        else:
-            extension_snapshot = extension_snapshot_for_profile(
-                code_bin,
-                None if matched_by == "default" else profile_name,
-                code_context_args(args),
-            )
-        snapshot["extensionSnapshot"] = extension_snapshot
+        profile, matched_by, extensions = inspect_profile(args, user_dir)
         require_profile_dir(profile, user_dir)
-        snapshot["profileFiles"] = snapshot_profile_files(
-            profile, include_mcp=args.include_mcp
+        files = snapshot_profile_files(profile, include_mcp=args.include_mcp)
+        if (
+            profile["id"]
+            and profile["sharedSettings"]
+            and "settings" not in profile["sharedWithDefault"]
+        ):
+            default = load_jsonc(user_dir / "settings.json")
+            settings = files.setdefault("settings.json", {})
+            for key in profile["sharedSettings"]:
+                if key in default:
+                    settings[key] = default[key]
+                else:
+                    settings.pop(key, None)
+        snapshot.update(
+            matchedBy=matched_by,
+            resolvedProfile=profile,
+            extensionSnapshot=extensions,
+            profileFiles=files,
         )
     elif args.include_default_settings:
         snapshot["defaultSettings"] = load_jsonc(user_dir / "settings.json", default={})
@@ -1140,7 +1133,7 @@ def command_snapshot(args: argparse.Namespace) -> None:
         write_json(out, snapshot)
         print(out)
     else:
-        print(json.dumps(snapshot, indent=2))
+        print_json(snapshot)
 
 
 def command_open_profile(args: argparse.Namespace) -> None:
@@ -1151,36 +1144,28 @@ def command_open_profile(args: argparse.Namespace) -> None:
         cmd.append(str(workspace))
     cmd += [*code_context_args(args), "--profile", args.profile]
     if args.dry_run:
-        print(
-            json.dumps(
-                {
-                    "dryRun": True,
-                    "profile": args.profile,
-                    "workspace": str(workspace) if workspace else None,
-                    "command": cmd,
-                },
-                indent=2,
-            )
+        print_json(
+            {
+                "dryRun": True,
+                "profile": args.profile,
+                "workspace": str(workspace) if workspace else None,
+                "command": cmd,
+            }
         )
         return
     if workspace and not workspace.exists():
         raise VscodeProfileError(f"Workspace path does not exist: {workspace}")
-    proc = subprocess.run(
-        cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    )
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         raise VscodeProfileError(
             proc.stderr.strip() or f"Command failed: {' '.join(cmd)}"
         )
-    print(
-        json.dumps(
-            {
-                "opened": True,
-                "profile": args.profile,
-                "workspace": str(workspace) if workspace else None,
-            },
-            indent=2,
-        )
+    print_json(
+        {
+            "opened": True,
+            "profile": args.profile,
+            "workspace": str(workspace) if workspace else None,
+        }
     )
 
 
@@ -1203,14 +1188,15 @@ def command_doctor(args: argparse.Namespace) -> None:
         "userDataDir": (
             str(expand_path(args.user_data_dir)) if args.user_data_dir else None
         ),
+        "cliContext": code_context_args(args),
         "cliContextWarning": cli_context_issue(args),
     }
     if resolved_bin:
         proc = subprocess.run(
             [str(resolved_bin), "--version", *code_context_args(args)],
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
+            check=False,
         )
         report["cliReturnCode"] = proc.returncode
         report["cliVersion"] = (
@@ -1218,7 +1204,7 @@ def command_doctor(args: argparse.Namespace) -> None:
         )
         report["cliStderr"] = proc.stderr.strip() or None
         report["ok"] = report["ok"] and proc.returncode == 0
-    print(json.dumps(report, indent=2))
+    print_json(report)
     if not report["ok"]:
         raise SystemExit(1)
 
@@ -1258,32 +1244,17 @@ def validate_restore_member_name(name: str, scope: str, profile_id: str | None) 
             len(tail) >= 2 and tail[0] == "snippets"
         )
 
-    if scope == "profile":
-        if (
-            len(parts) < 3
-            or parts[0] != "profiles"
-            or parts[1] != profile_id
-            or not valid_profile_tail(parts[2:])
+    if scope not in {"profile", "default-profile", "user-config"}:
+        raise VscodeProfileError(f"Unsupported backup scope: {scope}")
+    if parts[0] == "profiles" and len(parts) >= 3 and scope != "default-profile":
+        validate_profile_id(parts[1])
+        if (scope == "user-config" or parts[1] == profile_id) and valid_profile_tail(
+            parts[2:]
         ):
-            raise VscodeProfileError(f"Unexpected profile backup member: {name}")
+            return
+    elif scope != "profile" and valid_profile_tail(parts):
         return
-    if scope == "default-profile":
-        if len(parts) == 1 and parts[0] in SAFE_DEFAULT_FILES:
-            return
-        if len(parts) >= 2 and parts[0] == "snippets":
-            return
-        raise VscodeProfileError(f"Unexpected Default Profile backup member: {name}")
-    if scope == "user-config":
-        if len(parts) == 1 and parts[0] in SAFE_DEFAULT_FILES:
-            return
-        if len(parts) >= 2 and parts[0] == "snippets":
-            return
-        if len(parts) >= 3 and parts[0] == "profiles":
-            validate_profile_id(parts[1])
-            if valid_profile_tail(parts[2:]):
-                return
-        raise VscodeProfileError(f"Unexpected user-config backup member: {name}")
-    raise VscodeProfileError(f"Unsupported backup scope: {scope}")
+    raise VscodeProfileError(f"Unexpected {scope} backup member: {name}")
 
 
 def restore_members(
@@ -1386,20 +1357,16 @@ def command_restore(args: argparse.Namespace) -> None:
             "warning": "Close VS Code before confirming a multi-file restore. Extensions are not reconciled automatically.",
         }
         if not args.confirm:
-            print(json.dumps({"dryRun": True, **plan}, indent=2))
+            print_json({"dryRun": True, **plan})
             return
         recovery_path: Path | None = None
-        backup_args = argparse.Namespace(**vars(args))
-        backup_args.profile = manifest.get("profile")
-        backup_args.profile_id = manifest.get("profileId")
-        backup_args.skip_extensions = False
         backup_profile_id = (
             manifest.get("profileId") if manifest.get("scope") == "profile" else None
         )
         default_only = manifest.get("scope") == "default-profile"
         if collect_backup_items(user_dir, backup_profile_id, default_only=default_only):
             recovery_path, _ = create_backup_archive(
-                backup_args,
+                args,
                 user_dir,
                 expand_path(
                     args.backup_dir or (Path.home() / "Desktop" / BACKUP_DIR_NAME)
@@ -1426,30 +1393,18 @@ def command_restore(args: argparse.Namespace) -> None:
             raise VscodeProfileError(
                 f"Restore failed; rollback attempted: {exc}; rollback errors: {rollback_errors}"
             ) from exc
-    print(
-        json.dumps(
-            {
-                "restored": True,
-                **plan,
-                "recoveryArchive": str(recovery_path) if recovery_path else None,
-            },
-            indent=2,
-        )
+    print_json(
+        {
+            "restored": True,
+            **plan,
+            "recoveryArchive": str(recovery_path) if recovery_path else None,
+        }
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Inspect and safely maintain VS Code profiles by display name.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=textwrap.dedent("""
-            Examples:
-              python3 scripts/vscode_profile_manager.py doctor --variant code
-              python3 scripts/vscode_profile_manager.py show-profile --profile "Python"
-              python3 scripts/vscode_profile_manager.py backup --profile "Python"
-              python3 scripts/vscode_profile_manager.py merge-settings --profile "Python" --set-json '{"editor.formatOnSave":true}'
-              python3 scripts/vscode_profile_manager.py list-extensions --profile "Python" --show-versions
-            """),
     )
     parser.add_argument(
         "--variant",
@@ -1461,6 +1416,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--user-data-dir",
         help="Use an isolated VS Code --user-data-dir; its User child stores profile files",
+    )
+    parser.add_argument(
+        "--extensions-dir",
+        help="VS Code extension storage (defaults to <user-data-dir>/extensions for isolated instances)",
     )
     parser.add_argument("--code-bin", help="Override VS Code CLI binary/path")
 
@@ -1558,7 +1517,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--allow-comment-loss",
         action="store_true",
-        help="Allow rewriting a commented JSONC file as plain JSON",
+        help="Allow discarding comments inside values being replaced or removed",
     )
     p.add_argument(
         "--allow-shared-settings",
@@ -1567,29 +1526,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=command_merge_settings)
 
-    p = sub.add_parser(
-        "list-extensions", help="List extensions, optionally for a profile"
-    )
-    p.add_argument("--profile")
-    p.add_argument("--show-versions", action="store_true")
-    p.set_defaults(func=command_list_extensions)
-
-    p = sub.add_parser(
-        "install-extensions", help="Install extensions, optionally into a profile"
-    )
-    p.add_argument("--profile")
-    p.add_argument("--extensions", nargs="+", required=True)
-    p.add_argument("--force", action="store_true")
-    p.add_argument("--continue-on-error", action="store_true")
-    p.set_defaults(func=command_install_extensions)
-
-    p = sub.add_parser(
-        "uninstall-extensions", help="Uninstall extensions, optionally from a profile"
-    )
-    p.add_argument("--profile")
-    p.add_argument("--extensions", nargs="+", required=True)
-    p.add_argument("--continue-on-error", action="store_true")
-    p.set_defaults(func=command_uninstall_extensions)
+    for action, help_text in (
+        ("list", "List installed extensions"),
+        ("install", "Install extensions or update selected IDs with --force"),
+        ("uninstall", "Uninstall extensions"),
+        ("update", "Update all installed extensions in the selected profile"),
+    ):
+        p = sub.add_parser(f"{action}-extensions", help=help_text)
+        p.add_argument(
+            "--profile",
+            required=action == "update",
+            default="Default",
+            help="Profile display name",
+        )
+        p.set_defaults(
+            func=command_extensions,
+            operation=f"--{action}-extension",
+            force=False,
+            continue_on_error=False,
+        )
+        if action == "list":
+            p.add_argument("--show-versions", action="store_true")
+        elif action == "update":
+            p.set_defaults(operation="--update-extensions", extensions=[None])
+        else:
+            p.add_argument("--extensions", nargs="+", required=True)
+            p.add_argument("--continue-on-error", action="store_true")
+            if action == "install":
+                p.add_argument(
+                    "--force",
+                    action="store_true",
+                    help="Update existing extension IDs to the latest version",
+                )
 
     p = sub.add_parser(
         "snapshot", help="Create a JSON snapshot of one profile's files and extensions"
@@ -1613,7 +1581,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def normalize_global_args(argv: list[str]) -> list[str]:
     """Allow global options before or after the subcommand."""
-    globals_with_values = {"--variant", "--user-dir", "--user-data-dir", "--code-bin"}
+    globals_with_values = {
+        "--variant",
+        "--user-dir",
+        "--user-data-dir",
+        "--extensions-dir",
+        "--code-bin",
+    }
     front: list[str] = []
     rest: list[str] = []
     i = 0
@@ -1635,10 +1609,9 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args(normalize_global_args(sys.argv[1:]))
     try:
-        args.func(args)
-        return 0
+        return args.func(args) or 0
     except Exception as exc:  # noqa: BLE001 - CLI tool should print friendly errors
-        eprint(f"ERROR: {exc}")
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
 

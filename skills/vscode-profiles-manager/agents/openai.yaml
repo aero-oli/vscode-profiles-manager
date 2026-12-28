@@ -1,6 +1,6 @@
 interface:
   display_name: "VS Code Profiles Manager"
-  short_description: "Create and directly manage VS Code profiles"
-  default_prompt: "Use $vscode-profiles-manager to manage my VS Code profiles from what I ask for."
+  short_description: "Manage VS Code profiles, settings and extensions"
+  default_prompt: "Use $vscode-profiles-manager to show which VS Code settings my profiles share."
 policy:
   allow_implicit_invocation: true

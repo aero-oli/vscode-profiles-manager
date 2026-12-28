@@ -1,67 +1,43 @@
-# VS Code Profiles Manager Plugin
+# VS Code Profiles Manager
 
-A Codex plugin for directly managing VS Code profiles from natural-language requests. It packages the existing agent skill and Python helper in the portable Agent Plugins format.
+Manage VS Code, VS Code Insiders and VSCodium profiles by name in Codex. Create profiles, change settings, update extensions and back up or restore configuration.
 
-The agent discovers profiles by display name, uses official VS Code commands where available, safely edits supported profile files, manages extensions, and retains focused backup and restore tooling. Users do not need to create manifests or know VS Code's internal profile IDs.
+## Install
 
-## Typical use
+From this repository, run
 
-Ask the agent to:
-
-- create or open a profile;
-- add or update settings and extensions;
-- edit keybindings, tasks, snippets, or MCP configuration;
-- inspect, troubleshoot, back up, or restore a profile; or
-- guide or drive VS Code's Profiles UI for rename, icon, layout, import/export, deletion, and associations.
-
-Clear requests proceed with the authorization already given. The agent asks when a target or consequence remains unresolved and previews restores before applying them.
-
-## Install in Codex
-
-From this repository, register its local marketplace and install the plugin:
-
-```bash
+```sh
 codex plugin marketplace add .
 codex plugin add vscode-profiles-manager@vscode-profiles-tools
 ```
 
-Start a new chat after installation. Explicitly invoke the packaged skill with `$vscode-profiles-manager:vscode-profiles-manager`, or ask to manage a VS Code profile.
+Start a new chat and ask to manage a VS Code profile, or use `$vscode-profiles-manager:vscode-profiles-manager`. Reinstall after local source changes to refresh the cached copy. For the standalone skill, copy `skills/vscode-profiles-manager` to `~/.agents/skills/`.
 
-The marketplace at `.agents/plugins/marketplace.json` points to this repository's plugin root. After changing the local source, reinstall the plugin to refresh its cached copy. If your client does not offer CLI installation, restart the desktop app and install **VS Code Profiles Manager** from the **VS Code Profiles Tools** source in the Plugins Directory.
+The helper runs locally with Python 3.10+ and the standard library. Opening profiles and managing extensions requires `code`, `code-insiders`, `codium` or `--code-bin PATH`.
 
-This plugin uses local Python and VS Code tools; it has no MCP server or account connection. It requires a client with local execution access to the VS Code installation.
+## Examples
 
-To install just the standalone skill, copy `skills/vscode-profiles-manager/` into an agent skills directory such as `~/.agents/skills/vscode-profiles-manager`.
+- Show which settings my Python profile shares with Default.
+- Enable format on save in my Rust profile.
+- Update Ruff in my Python profile and check its version.
 
-## Package layout
+For direct use, run the helper from the repository root.
 
-```text
-plugin.json
-.agents/plugins/marketplace.json
-skills/vscode-profiles-manager/
-  SKILL.md
-  agents/openai.yaml
-  references/vscode-profiles-research.md
-  scripts/vscode_profile_manager.py
-tests/
+```sh
+helper=skills/vscode-profiles-manager/scripts/vscode_profile_manager.py
+python3 "$helper" show-profile --profile Python
+python3 "$helper" backup --profile Python
+python3 "$helper" merge-settings --profile Python --set-json '{"editor.formatOnSave":true}' --dry-run
+python3 "$helper" install-extensions --profile Python --extensions charliermarsh.ruff --force
+python3 "$helper" update-extensions --profile Python
 ```
 
-## Helper
+Remove `--dry-run` to apply a settings edit. Use `--force` to update selected extension IDs, or `update-extensions` to update all installed extensions in the selected profile. Extension changes return the installed versions. A failed operation produces a non-zero exit status even with `--continue-on-error`.
 
-```bash
-profile_helper="skills/vscode-profiles-manager/scripts/vscode_profile_manager.py"
-python3 "$profile_helper" doctor
-python3 "$profile_helper" list-profiles
-python3 "$profile_helper" show-profile --profile "Python"
-python3 "$profile_helper" backup --profile "Python"
-python3 "$profile_helper" merge-settings --profile "Python" --set-json '{"editor.formatOnSave":true}'
-python3 "$profile_helper" snapshot --profile "Python"
-```
+## Scope and recovery
 
-Run `python3 "$profile_helper" --help` for the complete command list. These examples run from the repository root; installed skills resolve the helper relative to their own skill directory. The helper requires Python 3.10+ and uses no third-party packages. Extension and profile-opening operations require `code`, `code-insiders`, `codium`, or an explicit `--code-bin`.
+- Back up Default before changing shared resources. Edit shared settings separately using `--allow-shared-settings`. Target Default explicitly for shared extensions.
+- For isolation, use a fresh `--user-data-dir DIR`. The helper now uses `DIR/extensions` unless you specify `--extensions-dir PATH`. Supply the existing extension path when reusing an older instance.
+- Preview `restore --archive PATH` before applying with `--confirm`. Restore overlays archived configuration files. Extensions are recorded for reference only.
 
-Discovery reads local profile registration first, with Settings Sync metadata as a fallback. Shared Default categories are identified by `show-profile`; shared settings edits require `--allow-shared-settings`.
-
-Backups include supported profile-owned configuration and extension snapshots. Back up Default separately before changing shared resources. Restore previews by default, validates payloads before writing, and stops if a required recovery backup fails. It restores archived files only, leaving extra files in place; it does not recreate profile registration, inheritance, UI state, or extensions.
-
-Run `python3 -m unittest discover -s tests` for focused helper tests. [Skill evaluation cases](tests/skill-evals.md) cover selection and agent workflows.
+See [profile details](skills/vscode-profiles-manager/references/vscode-profiles-research.md) or run `python3 "$helper" --help`. Run `python3 -m unittest discover -s tests` for helper tests. [Skill evaluation cases](tests/skill-evals.md) cover selection and workflows.

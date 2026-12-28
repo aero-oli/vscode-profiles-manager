@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "vscode-profiles-manager",
-  "version": "0.1.0",
-  "description": "Create, inspect, configure, back up, and restore VS Code profiles from natural-language requests.",
+  "version": "0.2.0",
+  "description": "Manage VS Code profiles, settings, extensions and configuration backups.",
   "author": {
     "name": "aero-oli",
     "url": "https://github.com/aero-oli"
@@ -13,8 +13,8 @@
     "com.openai": {
       "interface": {
         "displayName": "VS Code Profiles Manager",
-        "shortDescription": "Create and safely manage VS Code profiles",
-        "longDescription": "Manage VS Code, VS Code Insiders, and VSCodium profiles by name, including settings, extensions, backups, and restore previews.",
+        "shortDescription": "Manage VS Code profiles",
+        "longDescription": "Create profiles, edit settings, update extensions and restore configuration in VS Code, VS Code Insiders and VSCodium.",
         "developerName": "aero-oli",
         "category": "Developer Tools",
         "capabilities": ["Read", "Write"],
